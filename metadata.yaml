@@ -8,7 +8,7 @@ desc: >-
   每轮比对 system_prompt 和工具列表的指纹，命中量从 AstrBot 的请求统计表汇总。
   插件页有看板，显示最近 24 小时的命中率、走势和会话明细。
 help: 管理员发送 /prefix 查看统计，/prefix reset 清空裁剪记录。看板在插件页。
-version: 1.0.0
+version: 1.0.1
 author: Elauk
 repo: https://github.com/hckerelauk-git/astrbot_plugin_cache_hit_boost
 astrbot_version: ">=4.17.0"
