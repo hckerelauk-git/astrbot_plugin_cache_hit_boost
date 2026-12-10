@@ -392,12 +392,45 @@
     drawTrims(data.trims);
   }
 
+  function getBridge() {
+    return window.AstrBotPluginPage || window.AstrBotPluginView;
+  }
+
+  async function ensureBridge() {
+    for (var i = 0; i < 40; i++) {
+      var api = getBridge();
+      if (api && typeof api.apiGet === "function") {
+        if (typeof api.ready === "function") {
+          try {
+            await Promise.race([
+              api.ready(),
+              new Promise(function (_, reject) {
+                setTimeout(function () { reject(new Error("timeout")); }, 1500);
+              })
+            ]);
+          } catch (e) {}
+        }
+        return api;
+      }
+      await new Promise(function (r) { setTimeout(r, 50); });
+    }
+    return null;
+  }
+
+  async function fetchStats() {
+    var api = await ensureBridge();
+    if (api && typeof api.apiGet === "function") {
+      return await api.apiGet("stats");
+    }
+    var resp = await fetch(API, { credentials: "same-origin", cache: "no-store" });
+    if (!resp.ok) throw new Error("HTTP " + resp.status);
+    return await resp.json();
+  }
+
   async function load() {
     var dot = document.getElementById("dot");
     try {
-      var resp = await fetch(API, { credentials: "same-origin", cache: "no-store" });
-      if (!resp.ok) throw new Error("HTTP " + resp.status);
-      render(await resp.json());
+      render(await fetchStats());
       dot.className = "dot";
       document.getElementById("stamp").textContent = "更新于 " + clock(Math.floor(Date.now() / 1000));
     } catch (e) {
