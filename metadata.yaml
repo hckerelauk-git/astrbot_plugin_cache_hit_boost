@@ -1,0 +1,19 @@
+name: astrbot_plugin_cache_hit_boost
+display_name: 缓存命中增强
+short_desc: 上下文窗口攒够再裁，前缀缓存接得上
+desc: >-
+  历史攒到触发轮数才裁一次，裁完保留固定轮数，这段时间窗口开头不动，前缀缓存能接上。
+  工具列表按名字排序下发。
+  每轮记缓存命中量，插件页有看板。
+help: 管理员发送 /prefix 查看统计，/prefix reset 清空统计。看板在插件页。
+version: 1.0.0
+author: Elauk
+repo: https://github.com/hckerelauk-git/astrbot_plugin_cache_hit_boost
+astrbot_version: ">=4.17.0"
+tags:
+  - 缓存
+  - 成本
+views:
+  - name: dashboard
+    title: 缓存看板
+    target: plugin_page

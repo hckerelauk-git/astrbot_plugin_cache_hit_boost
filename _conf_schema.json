@@ -1,0 +1,26 @@
+{
+  "enabled": {
+    "description": "开启前缀守卫",
+    "hint": "总开关。关闭后不改上下文，只保留统计。",
+    "type": "bool",
+    "default": true
+  },
+  "keep_turns": {
+    "description": "裁剪后保留轮数",
+    "hint": "触发裁剪时保留的轮数。默认 12。",
+    "type": "int",
+    "default": 12
+  },
+  "trigger_turns": {
+    "description": "触发裁剪轮数",
+    "hint": "历史超过这个轮数时裁一次。默认 20，需大于保留轮数。",
+    "type": "int",
+    "default": 20
+  },
+  "sort_tools": {
+    "description": "工具列表按名字排序",
+    "hint": "关闭后工具顺序按注册顺序下发。",
+    "type": "bool",
+    "default": true
+  }
+}
