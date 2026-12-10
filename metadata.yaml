@@ -1,11 +1,13 @@
 name: astrbot_plugin_cache_hit_boost
 display_name: 缓存命中增强
-short_desc: 上下文窗口攒够再裁，前缀缓存接得上
+short_desc: 通过阶梯裁剪稳定前缀，提升缓存命中率
 desc: >-
-  历史攒到触发轮数才裁一次，裁完保留固定轮数，这段时间窗口开头不动，前缀缓存能接上。
-  工具列表按名字排序下发。
-  每轮记缓存命中量，插件页有看板。
-help: 管理员发送 /prefix 查看统计，/prefix reset 清空统计。看板在插件页。
+  通过把历史裁剪的时机从每轮一次改成攒够轮数才裁一次，让相邻请求的前缀保持一致，
+  模型侧的前缀缓存能连续命中。
+  工具列表按名字排序下发，消掉注册顺序抖动。
+  每轮比对 system_prompt 和工具列表的指纹，命中量从 AstrBot 的请求统计表汇总。
+  插件页有看板，显示最近 24 小时的命中率、走势和会话明细。
+help: 管理员发送 /prefix 查看统计，/prefix reset 清空裁剪记录。看板在插件页。
 version: 1.0.0
 author: Elauk
 repo: https://github.com/hckerelauk-git/astrbot_plugin_cache_hit_boost

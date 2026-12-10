@@ -9,7 +9,9 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import sqlite3
 import time
+from datetime import datetime, timezone
 
 from astrbot.api import AstrBotConfig, logger
 from astrbot.api.event import AstrMessageEvent, filter
@@ -403,34 +405,133 @@ class PrefixGuard(Star):
             "suggest": self.trigger_turns + 1,
         }
 
-    def _payload(self) -> dict:
-        totals = self._stats["totals"]
-        total_in = totals["cached"] + totals["other"]
+    def _db_path(self):
+        here = os.path.abspath(__file__)
+        root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(here))))
+        for candidate in (
+            os.path.join(root, "data", "data_v4.db"),
+            os.path.join("data", "data_v4.db"),
+        ):
+            if os.path.isfile(candidate):
+                return candidate
+        return None
 
+    @staticmethod
+    def _to_ts(value) -> int:
+        try:
+            moment = datetime.fromisoformat(str(value))
+        except (TypeError, ValueError):
+            return 0
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=timezone.utc)
+        return int(moment.timestamp())
+
+    def _db_snapshot(self, hours: int = 24):
+        """读 AstrBot 自己的请求统计表。"""
+        path = self._db_path()
+        if not path:
+            return None
+        cutoff = f"-{int(hours)} hours"
+        try:
+            conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=3)
+        except Exception:
+            return None
+        try:
+            cur = conn.cursor()
+            cur.execute(
+                "SELECT COUNT(*), COALESCE(SUM(token_input_cached),0), "
+                "COALESCE(SUM(token_input_other),0), COALESCE(SUM(token_output),0) "
+                "FROM chat_request_stats WHERE created_at >= datetime('now', ?)",
+                (cutoff,),
+            )
+            req, cached, other, output = cur.fetchone()
+
+            cur.execute(
+                "SELECT umo, COUNT(*), COALESCE(SUM(token_input_cached),0), "
+                "COALESCE(SUM(token_input_other),0), COALESCE(SUM(token_output),0), "
+                "MAX(created_at) "
+                "FROM chat_request_stats WHERE created_at >= datetime('now', ?) "
+                "AND umo IS NOT NULL AND umo != '' "
+                "GROUP BY umo ORDER BY MAX(created_at) DESC LIMIT 50",
+                (cutoff,),
+            )
+            session_rows = cur.fetchall()
+
+            cur.execute(
+                "SELECT created_at, COALESCE(token_input_cached,0), "
+                "COALESCE(token_input_other,0) "
+                "FROM chat_request_stats WHERE created_at >= datetime('now', ?) "
+                "AND COALESCE(token_input_cached,0) + COALESCE(token_input_other,0) > 0 "
+                "ORDER BY created_at DESC LIMIT ?",
+                (cutoff, SERIES_MAX),
+            )
+            series_rows = cur.fetchall()[::-1]
+        except Exception:
+            return None
+        finally:
+            conn.close()
+
+        local_sessions = self._stats["sessions"]
         sessions = []
-        for umo, item in self._stats["sessions"].items():
-            item_in = item["cached"] + item["other"]
+        for umo, count, c, o, out, last_at in session_rows:
+            total = c + o
+            local = local_sessions.get(umo, {})
             sessions.append(
                 {
                     "umo": umo,
-                    "req": item["req"],
-                    "rounds": item.get("rounds", 0),
-                    "cached": item["cached"],
-                    "other": item["other"],
-                    "output": item["output"],
-                    "rate": round(item["cached"] / item_in * 100, 1) if item_in else 0.0,
-                    "last_rate": item.get("last_rate", 0.0),
-                    "trimmed": item.get("trimmed", 0),
-                    "last": item.get("last", 0),
+                    "req": count,
+                    "rounds": local.get("rounds", 0),
+                    "cached": c,
+                    "other": o,
+                    "output": out,
+                    "rate": round(c / total * 100, 1) if total else 0.0,
+                    "last_rate": local.get("last_rate", 0.0),
+                    "trimmed": local.get("trimmed", 0),
+                    "last": self._to_ts(last_at),
                 }
             )
-        sessions.sort(key=lambda row: row["last"], reverse=True)
 
-        rounds = [row["rounds"] for row in sessions if row["rounds"]]
-        avg_rounds = round(sum(rounds) / len(rounds), 1) if rounds else 0
+        series = [
+            [self._to_ts(row[0]), row[1], row[2]] for row in series_rows
+        ]
+        last_rate = 0.0
+        if series:
+            tail_cached, tail_other = series[-1][1], series[-1][2]
+            if tail_cached + tail_other:
+                last_rate = round(tail_cached / (tail_cached + tail_other) * 100, 1)
 
         return {
-            "summary": {
+            "hours": hours,
+            "req": req,
+            "cached": cached,
+            "other": other,
+            "output": output,
+            "last_rate": last_rate,
+            "sessions": sessions,
+            "series": series,
+        }
+
+    def _payload(self) -> dict:
+        totals = self._stats["totals"]
+        snapshot = self._db_snapshot()
+
+        if snapshot and snapshot["req"]:
+            total_in = snapshot["cached"] + snapshot["other"]
+            summary = {
+                "req": snapshot["req"],
+                "cached": snapshot["cached"],
+                "other": snapshot["other"],
+                "output": snapshot["output"],
+                "rate": round(snapshot["cached"] / total_in * 100, 1) if total_in else 0.0,
+                "last_rate": snapshot["last_rate"],
+                "saved": int(snapshot["cached"] * 0.9),
+                "hours": snapshot["hours"],
+            }
+            sessions = snapshot["sessions"]
+            series = snapshot["series"]
+        else:
+            total_in = totals["cached"] + totals["other"]
+            summary = {
                 "req": totals["req"],
                 "cached": totals["cached"],
                 "other": totals["other"],
@@ -438,15 +539,44 @@ class PrefixGuard(Star):
                 "rate": round(totals["cached"] / total_in * 100, 1) if total_in else 0.0,
                 "last_rate": totals.get("last_rate", 0.0),
                 "saved": int(totals["cached"] * 0.9),
+                "hours": 0,
+            }
+            sessions = []
+            for umo, item in self._stats["sessions"].items():
+                item_in = item["cached"] + item["other"]
+                sessions.append(
+                    {
+                        "umo": umo,
+                        "req": item["req"],
+                        "rounds": item.get("rounds", 0),
+                        "cached": item["cached"],
+                        "other": item["other"],
+                        "output": item["output"],
+                        "rate": round(item["cached"] / item_in * 100, 1) if item_in else 0.0,
+                        "last_rate": item.get("last_rate", 0.0),
+                        "trimmed": item.get("trimmed", 0),
+                        "last": item.get("last", 0),
+                    }
+                )
+            sessions.sort(key=lambda row: row["last"], reverse=True)
+            series = self._stats["series"][-SERIES_MAX:]
+
+        rounds = [row["rounds"] for row in sessions if row["rounds"]]
+        summary.update(
+            {
                 "trim_events": totals["trim_events"],
                 "trimmed": totals["trimmed"],
                 "sorted": totals["sorted"],
                 "sp_changed": totals.get("sp_changed", 0),
                 "tool_changed": totals.get("tool_changed", 0),
-                "avg_rounds": avg_rounds,
+                "avg_rounds": round(sum(rounds) / len(rounds), 1) if rounds else 0,
                 "since": int(self._stats.get("since", 0)),
-            },
-            "series": self._stats["series"][-SERIES_MAX:],
+            }
+        )
+
+        return {
+            "summary": summary,
+            "series": series,
             "sessions": sessions[:50],
             "trims": self._stats["trims"][-30:][::-1],
             "config": {
