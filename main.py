@@ -26,6 +26,40 @@ TRIMS_MAX = 60
 SESSIONS_MAX = 300
 FLUSH_INTERVAL = 10.0
 
+# 元 / 百万 token，(未命中输入价, 命中输入价)。键按子串匹配，长的写前面。
+# 走中转时实际价格以中转为准，这里只是官方参考价，可在插件配置里覆盖。
+PRICE_TABLE = (
+    ("deepseek-v4-pro", 3.0, 0.025),
+    ("deepseek-v4-flash", 1.0, 0.02),
+    ("deepseek-v3", 2.0, 0.5),
+    ("minimax-m3.1-flash", 1.0, 0.2),
+    ("minimax-m3", 2.1, 0.42),
+    ("ernie-5.5-flash", 2.0, 0.1),
+    ("sensenova-6.8-flash", 3.0, 0.6),
+    ("glm-5.3", 1.0, 0.2),
+    ("kimi-k3", 1.0, 0.2),
+    ("gpt-oss-120b", 0.6, 0.06),
+)
+DEFAULT_PRICE = (0.0, 0.0)
+
+
+def _price(model: str, overrides=None):
+    """返回 (未命中价, 命中价, 命中依据)。"""
+    name = (model or "").lower()
+    if isinstance(overrides, dict):
+        for key, val in overrides.items():
+            if not key or key.lower() not in name:
+                continue
+            try:
+                pair = str(val).replace("，", ",").split(",")
+                return float(pair[0]), float(pair[1]), key
+            except (IndexError, TypeError, ValueError):
+                continue
+    for key, miss, hit in PRICE_TABLE:
+        if key in name:
+            return miss, hit, key
+    return DEFAULT_PRICE[0], DEFAULT_PRICE[1], ""
+
 
 def _digest(value) -> str:
     text = "" if value is None else str(value)
@@ -126,6 +160,7 @@ class PrefixGuard(Star):
         self.cfg = config
         self._last_flush = 0.0
         self._dirty = False
+        self._umo_cache = {}
         self._stats = self._load_stats()
 
     # ---------------------------------------------------------------- 配置
@@ -358,10 +393,16 @@ class PrefixGuard(Star):
         total_in = totals["cached"] + totals["other"]
         rate = totals["cached"] / total_in * 100 if total_in else 0.0
         saved = int(totals["cached"] * 0.9)
+
+        umo = str(getattr(event, "unified_msg_origin", "") or "")
+        picked = self._detect_model(umo)
+        models = self._db_models("", days=1)
+        money = sum(row["saved"] for row in models)
+
         yield event.plain_result(
             f"请求 {totals['req']} 次\n"
             f"缓存命中 {totals['cached']:,} / 输入 {total_in:,}，命中率 {rate:.1f}%\n"
-            f"等效节省 {saved:,} token\n"
+            f"等效节约 ¥{money:.4f}（{picked['model'] or '未知模型'}）\n"
             f"裁剪 {totals['trim_events']} 次，移除 {totals['trimmed']} 轮\n"
             f"工具重排 {totals['sorted']} 次\n"
             f"system_prompt 变化 {totals['sp_changed']} 次，工具列表变化 {totals['tool_changed']} 次"
@@ -386,7 +427,7 @@ class PrefixGuard(Star):
     async def terminate(self) -> None:
         self._flush(force=True)
 
-    def _diagnose(self) -> dict:
+    def _diagnose(self, models=None) -> dict:
         max_turns = None
         try:
             config = self.context.get_config()
@@ -399,10 +440,18 @@ class PrefixGuard(Star):
         if isinstance(max_turns, int) and max_turns > 0:
             limited = max_turns <= self.trigger_turns
 
+        # 请求量够多却几乎不命中的模型，前缀再稳也拿不到缓存
+        dead = [
+            row["model"]
+            for row in (models or [])
+            if row["req"] >= 5 and row["rate"] <= 1.0
+        ]
+
         return {
             "max_turns": max_turns,
             "limited": limited,
             "suggest": self.trigger_turns + 1,
+            "dead_models": dead,
         }
 
     def _db_path(self):
@@ -425,6 +474,316 @@ class PrefixGuard(Star):
         if moment.tzinfo is None:
             moment = moment.replace(tzinfo=timezone.utc)
         return int(moment.timestamp())
+
+    # ------------------------------------------------------------ 模型侦测
+
+    def _config_model(self, umo: str) -> str:
+        """会话配置里名义上的主对话模型。"""
+        try:
+            conf = self.context.get_config(umo or None)
+            return str(
+                conf.get("agent", {})
+                .get("config", {})
+                .get("model", {})
+                .get("provider_id")
+                or ""
+            )
+        except Exception:
+            return ""
+
+    def _db_models(self, umo: str = "", days: int = 7, sessions_only: bool = False):
+        """按模型统计请求量。umo 为空时统计全部会话。"""
+        path = self._db_path()
+        if not path:
+            return []
+        sql = (
+            "SELECT provider_model, COUNT(*), "
+            "COALESCE(SUM(token_input_cached),0), COALESCE(SUM(token_input_other),0) "
+            "FROM chat_request_stats "
+            "WHERE created_at >= datetime('now', ?) "
+            "AND provider_model IS NOT NULL AND provider_model != ''"
+        )
+        params = [f"-{int(days)} days"]
+        if umo:
+            sql += " AND umo = ?"
+            params.append(umo)
+        elif sessions_only:
+            # 插件内部的图片描述、标题生成不算对话
+            sql += " AND umo IS NOT NULL AND umo != ''"
+        sql += " GROUP BY provider_model ORDER BY 2 DESC LIMIT 12"
+        try:
+            conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=3)
+        except Exception:
+            return []
+        try:
+            rows = conn.cursor().execute(sql, params).fetchall()
+        except Exception:
+            return []
+        finally:
+            conn.close()
+
+        out = []
+        for model, count, cached, other in rows:
+            total = (cached or 0) + (other or 0)
+            miss, hit, key = _price(model, self._price_overrides())
+            out.append(
+                {
+                    "model": model,
+                    "req": count,
+                    "cached": cached or 0,
+                    "other": other or 0,
+                    "rate": round((cached or 0) / total * 100, 1) if total else 0.0,
+                    "saved": round((cached or 0) * (miss - hit) / 1_000_000, 4),
+                    "priced": bool(key),
+                }
+            )
+        return out
+
+    def _detect_model(self, umo: str, req=None, event=None) -> dict:
+        """按请求记录判实际在用的模型，不依赖配置文件放在哪。
+
+        优先级：本次请求显式指定 > 会话内选择的模型 > 请求表里的实际记录 > 会话配置。
+        """
+        if req is not None:
+            picked = getattr(req, "model", None)
+            if picked:
+                return {"model": str(picked), "source": "request"}
+        if event is not None:
+            try:
+                picked = event.get_extra("selected_model")
+            except Exception:
+                picked = None
+            if picked:
+                return {"model": str(picked), "source": "session"}
+
+        conf_model = self._config_model(umo)
+        rows = self._db_models(umo, days=7)
+        if rows:
+            return {"model": rows[0]["model"], "source": "actual", "config": conf_model}
+        if conf_model:
+            return {"model": conf_model, "source": "config"}
+        return {"model": "", "source": "none"}
+
+    def _price_overrides(self):
+        """支持每行 模型片段=未命中价,命中价，也认 JSON 对象。"""
+        raw = self._conf("price_overrides", "")
+        if isinstance(raw, dict):
+            return raw
+        text = str(raw or "").strip()
+        if not text:
+            return {}
+        if text.startswith("{"):
+            try:
+                data = json.loads(text)
+                return data if isinstance(data, dict) else {}
+            except Exception:
+                return {}
+        out = {}
+        for line in text.splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, _, val = line.partition("=")
+            key, val = key.strip(), val.strip()
+            if key and val:
+                out[key] = val
+        return out
+
+    # ------------------------------------------------------------ 配置档案
+
+    @staticmethod
+    def _role_model(conf, role: str) -> str:
+        try:
+            if role == "main":
+                return str(
+                    conf.get("agent", {})
+                    .get("config", {})
+                    .get("model", {})
+                    .get("provider_id")
+                    or ""
+                )
+            if role == "vision":
+                return str(
+                    conf.get("provider_settings", {}).get(
+                        "default_image_caption_provider_id"
+                    )
+                    or ""
+                )
+            if role == "compress":
+                return str(
+                    conf.get("agent", {})
+                    .get("config", {})
+                    .get("compression", {})
+                    .get("provider_id")
+                    or ""
+                )
+        except Exception:
+            pass
+        return ""
+
+    def _profiles(self):
+        """所有配置文件，带主对话、视觉、压缩三个模型。"""
+        out = []
+        try:
+            mgr = self.context.astrbot_config_mgr
+            infos = mgr.get_conf_list()
+        except Exception:
+            return out
+        for info in infos or []:
+            cid = str(info.get("id") or "")
+            try:
+                conf = mgr.confs.get(cid)
+            except Exception:
+                conf = None
+            if conf is None:
+                continue
+            out.append(
+                {
+                    "id": cid,
+                    "name": str(info.get("name") or cid[:8]),
+                    "path": str(info.get("path") or ""),
+                    "main_model": self._role_model(conf, "main"),
+                    "vision_model": self._role_model(conf, "vision"),
+                    "compress_model": self._role_model(conf, "compress"),
+                }
+            )
+        return out
+
+    def _conf_id_for(self, umo: str) -> str:
+        if not umo:
+            return "default"
+        if umo in self._umo_cache:
+            return self._umo_cache[umo]
+        cid = "default"
+        try:
+            info = self.context.astrbot_config_mgr.get_conf_info(umo)
+            cid = str(info.get("id") or "default")
+        except Exception:
+            pass
+        self._umo_cache[umo] = cid
+        return cid
+
+    @staticmethod
+    def _role_of(model: str, profile: dict) -> str:
+        """按配置里担任的角色给模型打标。"""
+        name = (model or "").lower()
+        if not name:
+            return "other"
+        for role, key in (
+            ("main", "main_model"),
+            ("vision", "vision_model"),
+            ("compress", "compress_model"),
+        ):
+            target = str(profile.get(key) or "").split("/")[-1].lower()
+            if target and target in name:
+                return role
+        return "other"
+
+    def _db_by_conf(self, hours: int = 24, profiles=None):
+        """按配置文件聚合消耗，模型带上角色标签。"""
+        path = self._db_path()
+        if not path:
+            return []
+        try:
+            conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=3)
+        except Exception:
+            return []
+        try:
+            rows = conn.cursor().execute(
+                "SELECT umo, provider_model, COUNT(*), "
+                "COALESCE(SUM(token_input_cached),0), COALESCE(SUM(token_input_other),0) "
+                "FROM chat_request_stats WHERE created_at >= datetime('now', ?) "
+                "AND provider_model IS NOT NULL AND provider_model != '' "
+                "GROUP BY umo, provider_model",
+                (f"-{int(hours)} hours",),
+            ).fetchall()
+        except Exception:
+            return []
+        finally:
+            conn.close()
+
+        if profiles is None:
+            profiles = self._profiles()
+        by_id = {p["id"]: p for p in profiles}
+        overrides = self._price_overrides()
+        buckets = {}
+
+        for umo, model, count, cached, other in rows:
+            cid = self._conf_id_for(umo or "")
+            item = buckets.get(cid)
+            if item is None:
+                meta = by_id.get(cid) or {}
+                item = {
+                    "id": cid,
+                    "name": meta.get("name", cid[:8]),
+                    "main_model": meta.get("main_model", ""),
+                    "vision_model": meta.get("vision_model", ""),
+                    "compress_model": meta.get("compress_model", ""),
+                    "req": 0,
+                    "cached": 0,
+                    "other": 0,
+                    "saved": 0.0,
+                    "models": {},
+                }
+                buckets[cid] = item
+
+            miss, hit, key = _price(model, overrides)
+            money = cached * (miss - hit) / 1_000_000 if key else 0.0
+            item["req"] += count
+            item["cached"] += cached
+            item["other"] += other
+            item["saved"] += money
+
+            role = self._role_of(model, by_id.get(cid) or {})
+            slot = item["models"].setdefault(
+                model,
+                {"model": model, "role": role, "req": 0, "cached": 0, "other": 0, "saved": 0.0},
+            )
+            slot["req"] += count
+            slot["cached"] += cached
+            slot["other"] += other
+            slot["saved"] += money
+
+        out = []
+        for item in buckets.values():
+            total = item["cached"] + item["other"]
+            item["rate"] = round(item["cached"] / total * 100, 1) if total else 0.0
+            item["saved"] = round(item["saved"], 4)
+            models = sorted(item["models"].values(), key=lambda r: r["req"], reverse=True)
+            for row in models:
+                row_total = row["cached"] + row["other"]
+                row["rate"] = (
+                    round(row["cached"] / row_total * 100, 1) if row_total else 0.0
+                )
+                row["saved"] = round(row["saved"], 4)
+            item["models"] = models
+
+            # 配置声明的三个角色，各自实际跑了多少次
+            roles = {}
+            for role, key in (
+                ("main", "main_model"),
+                ("vision", "vision_model"),
+                ("compress", "compress_model"),
+            ):
+                declared = str(item.get(key) or "")
+                target = declared.split("/")[-1].lower()
+                hit = None
+                if target:
+                    for row in models:
+                        if target in str(row["model"]).lower():
+                            hit = row
+                            break
+                roles[role] = {
+                    "model": declared,
+                    "req": hit["req"] if hit else 0,
+                    "rate": hit["rate"] if hit else 0.0,
+                    "saved": hit["saved"] if hit else 0.0,
+                }
+            item["roles"] = roles
+            out.append(item)
+
+        out.sort(key=lambda r: r["req"], reverse=True)
+        return out
 
     def _db_snapshot(self, hours: int = 24):
         """读 AstrBot 自己的请求统计表。"""
@@ -514,6 +873,25 @@ class PrefixGuard(Star):
     def _payload(self) -> dict:
         totals = self._stats["totals"]
         snapshot = self._db_snapshot()
+        models = self._db_models("", days=1)
+        profiles = self._profiles()
+        by_conf = self._db_by_conf(24, profiles)
+        session_models = self._db_models("", days=1, sessions_only=True)
+        conf_model = self._config_model("")
+
+        # 主对话模型只看真实会话，插件内部调用不算
+        if session_models:
+            main_model, main_source = session_models[0]["model"], "actual"
+        elif models:
+            main_model, main_source = models[0]["model"], "actual"
+        elif conf_model:
+            main_model, main_source = conf_model, "config"
+        else:
+            main_model, main_source = "", "none"
+
+        miss_price, hit_price, price_key = _price(
+            main_model, self._price_overrides()
+        )
 
         if snapshot and snapshot["req"]:
             total_in = snapshot["cached"] + snapshot["other"]
@@ -561,6 +939,46 @@ class PrefixGuard(Star):
             sessions.sort(key=lambda row: row["last"], reverse=True)
             series = self._stats["series"][-SERIES_MAX:]
 
+        # 金额按每个模型自己的输入价算，主模型单独给一份
+        saved_money = round(sum(row["saved"] for row in models), 4)
+
+        # 给全局模型表补角色：视觉、压缩优先，主对话次之
+        role_map = {}
+        for prof in profiles:
+            for role, key in (
+                ("vision", "vision_model"),
+                ("compress", "compress_model"),
+                ("main", "main_model"),
+            ):
+                target = str(prof.get(key) or "").split("/")[-1].lower()
+                if target:
+                    role_map.setdefault(target, role)
+        for row in models:
+            name = str(row["model"]).lower()
+            row["role"] = "other"
+            for target, role in role_map.items():
+                if target in name:
+                    row["role"] = role
+                    break
+
+        main_cached, main_rate = 0, 0.0
+        for row in (session_models or models):
+            if row["model"] == main_model:
+                main_cached, main_rate = row["cached"], row["rate"]
+                break
+        summary["saved_money"] = saved_money
+        summary["saved_money_main"] = round(
+            main_cached * (miss_price - hit_price) / 1_000_000, 4
+        )
+        summary["miss_price"] = miss_price
+        summary["hit_price"] = hit_price
+        summary["priced"] = bool(price_key)
+        summary["main_model"] = main_model
+        summary["model_source"] = main_source
+        summary["config_model"] = conf_model
+        summary["main_rate"] = main_rate
+        summary["main_cached"] = main_cached
+
         rounds = [row["rounds"] for row in sessions if row["rounds"]]
         summary.update(
             {
@@ -578,13 +996,16 @@ class PrefixGuard(Star):
             "summary": summary,
             "series": series,
             "sessions": sessions[:50],
+            "models": models,
+            "profiles": profiles,
+            "by_conf": by_conf,
             "trims": self._stats["trims"][-30:][::-1],
             "config": {
                 "enabled": self.enabled,
                 "keep_turns": self.keep_turns,
                 "trigger_turns": self.trigger_turns,
             },
-            "diagnostic": self._diagnose(),
+            "diagnostic": self._diagnose(models),
         }
 
     async def _api_stats(self):

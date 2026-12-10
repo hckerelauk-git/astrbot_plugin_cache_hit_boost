@@ -6,9 +6,10 @@ desc: >-
   模型侧的前缀缓存能连续命中。
   工具列表按名字排序下发，消掉注册顺序抖动。
   每轮比对 system_prompt 和工具列表的指纹，命中量从 AstrBot 的请求统计表汇总。
-  插件页有看板，显示最近 24 小时的命中率、走势和会话明细。
+  看板按配置文件拆开统计，能按配置筛选，并列出主对话、视觉、压缩三个模型各自的调用量。
+  缓存命中的 token 按模型输入价折算成金额，价格可在插件配置里覆盖。
 help: 管理员发送 /prefix 查看统计，/prefix reset 清空裁剪记录。看板在插件页。
-version: 1.0.2
+version: 1.0.3
 author: Elauk
 repo: https://github.com/hckerelauk-git/astrbot_plugin_cache_hit_boost
 astrbot_version: ">=4.17.0"

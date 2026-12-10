@@ -69,6 +69,29 @@
   }
   button:hover { border-color: var(--accent); }
   button:active { transform: translateY(1px); }
+  select {
+    background: var(--card);
+    color: var(--text);
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    padding: 4px 8px;
+    font-size: 12px;
+    max-width: 240px;
+    cursor: pointer;
+  }
+  select:hover { border-color: var(--accent); }
+  .role {
+    display: inline-block;
+    font-size: 10px;
+    color: var(--muted);
+    border: 1px solid var(--line);
+    border-radius: 3px;
+    padding: 0 4px;
+    margin: 3px 4px 0 0;
+    white-space: nowrap;
+  }
+  .role.vision { color: var(--accent); border-color: var(--accent); }
+  .role.compress { color: var(--warn); border-color: var(--warn); }
 
   .banner {
     display: none;
@@ -166,6 +189,9 @@
   <header>
     <h1>缓存看板</h1>
     <span class="tag">缓存命中增强</span>
+    <select id="filter" title="按配置文件筛选">
+      <option value="">全部配置</option>
+    </select>
     <span class="spacer"></span>
     <span class="stamp"><span class="dot" id="dot"></span><span id="stamp">加载中</span></span>
     <button id="reload">刷新</button>
@@ -190,9 +216,9 @@
       <div class="n">输入 <span id="m-in">--</span></div>
     </div>
     <div class="card">
-      <div class="k">等效节省 token</div>
-      <div class="v" id="m-saved">--</div>
-      <div class="n">按命中价 1/10 估算</div>
+      <div class="k">等效节约</div>
+      <div class="v"><span id="m-money">--</span></div>
+      <div class="n" id="m-money-note">按输入价估算</div>
     </div>
     <div class="card">
       <div class="k">窗口</div>
@@ -204,6 +230,16 @@
   <div class="panel">
     <h2>命中率走势</h2>
     <div id="chart"></div>
+  </div>
+
+  <div class="panel">
+    <h2>配置消耗 · 近 24 小时</h2>
+    <div id="confs"></div>
+  </div>
+
+  <div class="panel">
+    <h2 id="models-title">模型命中 · 近 24 小时</h2>
+    <div id="models"></div>
   </div>
 
   <div class="cols">
@@ -247,6 +283,11 @@
     if (parts.length >= 3) return parts[1] + " · " + parts.slice(2).join(":");
     return String(umo || "");
   }
+  function shortModel(m) {
+    var s = String(m || "");
+    var parts = s.split("/");
+    return parts[parts.length - 1] || s;
+  }
   function clock(ts) {
     if (!ts) return "--";
     var d = new Date(ts * 1000);
@@ -257,6 +298,12 @@
     if (v >= 70) return "hi";
     if (v < 40) return "lo";
     return "mid";
+  }
+  function money(v) {
+    var n = Number(v || 0);
+    if (n >= 100) return "¥" + n.toFixed(1);
+    if (n >= 1) return "¥" + n.toFixed(2);
+    return "¥" + n.toFixed(4);
   }
 
   function drawChart(series) {
@@ -357,6 +404,77 @@
     box.innerHTML = html + '</tbody></table>';
   }
 
+  function roleTag(role) {
+    if (role === "vision") return '<span class="role vision">视觉</span>';
+    if (role === "compress") return '<span class="role compress">压缩</span>';
+    if (role === "main") return '<span class="role">主对话</span>';
+    return "";
+  }
+
+  function roleChip(cls, label, info) {
+    if (!info || !info.model) return "";
+    var name = esc(shortModel(info.model));
+    var count = info.req > 0 ? " · " + fmt(info.req) + " 次" : " · 未调用";
+    return '<span class="role ' + cls + '">' + label + ' ' + name + count + '</span>';
+  }
+
+  function drawConfs(list, active) {
+    var box = document.getElementById("confs");
+    if (!list || !list.length) {
+      box.innerHTML = '<div class="empty">还没有配置数据</div>';
+      return;
+    }
+    var html = '<table><thead><tr>' +
+      '<th>配置</th><th class="num">请求</th>' +
+      '<th class="num">命中率</th><th class="num">节约</th>' +
+      '</tr></thead><tbody>';
+    list.forEach(function (c) {
+      var cls = c.rate >= 70 ? "hi" : (c.rate < 5 ? "lo" : "mid");
+      var style = active && c.id === active
+        ? ' style="background:rgba(91,157,255,.09)"' : "";
+      var roles = "";
+      var r = c.roles || {};
+      roles += roleChip("", "主", r.main);
+      roles += roleChip("vision", "视觉", r.vision);
+      roles += roleChip("compress", "压缩", r.compress);
+      html += '<tr' + style + '>' +
+        '<td><b>' + esc(c.name) + '</b><br>' +
+        '<span class="role">' + esc(String(c.id).slice(0, 14)) + '</span>' +
+        (roles ? '<br>' + roles : '') + '</td>' +
+        '<td class="num">' + fmt(c.req) + '</td>' +
+        '<td class="num ' + cls + '">' + pct(c.rate) + '%</td>' +
+        '<td class="num">' + money(c.saved) + '</td>' +
+        '</tr>';
+    });
+    box.innerHTML = html + '</tbody></table>';
+  }
+
+  function drawModels(list, mainModel) {
+    var box = document.getElementById("models");
+    if (!list || !list.length) {
+      box.innerHTML = '<div class="empty">还没有请求记录</div>';
+      return;
+    }
+    var html = '<table><thead><tr>' +
+      '<th>模型</th><th class="num">请求</th><th class="num">命中 token</th>' +
+      '<th class="num">输入 token</th><th class="num">命中率</th><th class="num">节约</th>' +
+      '</tr></thead><tbody>';
+    list.forEach(function (m) {
+      var cls = m.rate >= 70 ? "hi" : (m.rate < 5 ? "lo" : "mid");
+      var name = esc(m.model);
+      if (mainModel && m.model === mainModel) name = '<b>' + name + '</b>';
+      html += '<tr>' +
+        '<td class="mono">' + name + roleTag(m.role) + '</td>' +
+        '<td class="num">' + fmt(m.req) + '</td>' +
+        '<td class="num">' + fmt(m.cached) + '</td>' +
+        '<td class="num">' + fmt((m.cached || 0) + (m.other || 0)) + '</td>' +
+        '<td class="num ' + cls + '">' + pct(m.rate) + '%</td>' +
+        '<td class="num">' + money(m.saved) + '</td>' +
+        '</tr>';
+    });
+    box.innerHTML = html + '</tbody></table>';
+  }
+
   function render(data) {
     var s = data.summary || {};
     var c = data.config || {};
@@ -367,7 +485,10 @@
     document.getElementById("m-avg").textContent = s.avg_rounds === undefined ? "--" : s.avg_rounds;
     document.getElementById("m-cached").textContent = fmt(s.cached);
     document.getElementById("m-in").textContent = fmt((s.cached || 0) + (s.other || 0));
-    document.getElementById("m-saved").textContent = fmt(s.saved);
+    document.getElementById("m-money").textContent = money(s.saved_money);
+    document.getElementById("m-money-note").textContent = s.main_model
+      ? "主 " + shortModel(s.main_model) + " 命中 " + pct(s.main_rate) + "%"
+      : "按各模型输入价估算";
     document.getElementById("m-keep").textContent = fmt(c.keep_turns);
     document.getElementById("m-trigger").textContent = fmt(c.trigger_turns);
     document.getElementById("m-trims").textContent = fmt(s.trim_events);
@@ -379,13 +500,51 @@
 
     var diag = data.diagnostic || {};
     var banner = document.getElementById("banner");
+    var notes = [];
     if (diag.limited) {
+      notes.push("核心按轮裁剪 max_turns = " + diag.max_turns +
+        "，小于触发轮数 " + (c.trigger_turns || "") + "。改成 -1 后阶梯窗口才生效。");
+    }
+    if (diag.dead_models && diag.dead_models.length) {
+      notes.push(diag.dead_models.join("、") +
+        " 请求量够了但缓存命中为 0，这条链路没有返回缓存。");
+    }
+    if (notes.length) {
       banner.style.display = "block";
-      banner.textContent = "核心按轮裁剪 max_turns = " + diag.max_turns +
-        "，小于触发轮数 " + (c.trigger_turns || "") + "。改成 -1 后阶梯窗口才生效。";
+      banner.textContent = notes.join(" ");
     } else {
       banner.style.display = "none";
     }
+
+    var byConf = data.by_conf || [];
+    var sel = document.getElementById("filter");
+    var want = [""].concat(byConf.map(function (c) { return c.id; }));
+    var now = Array.prototype.map.call(sel.options, function (o) { return o.value; });
+    if (want.join("|") !== now.join("|")) {
+      var keep = sel.value;
+      sel.innerHTML = '<option value="">全部配置</option>' +
+        byConf.map(function (c) {
+          return '<option value="' + esc(c.id) + '">' + esc(c.name) + '</option>';
+        }).join("");
+      if (want.indexOf(keep) >= 0) sel.value = keep;
+    }
+    var active = sel.value;
+
+    drawConfs(byConf, active);
+
+    var shown = data.models || [];
+    var title = "模型命中 · 近 24 小时";
+    if (active) {
+      for (var i = 0; i < byConf.length; i++) {
+        if (byConf[i].id === active) {
+          shown = byConf[i].models;
+          title = "模型命中 · " + byConf[i].name;
+          break;
+        }
+      }
+    }
+    document.getElementById("models-title").textContent = title;
+    drawModels(shown, s.main_model);
 
     drawChart(data.series);
     drawSessions(data.sessions);
@@ -427,10 +586,13 @@
     return await resp.json();
   }
 
+  var lastData = null;
+
   async function load() {
     var dot = document.getElementById("dot");
     try {
-      render(await fetchStats());
+      lastData = await fetchStats();
+      render(lastData);
       dot.className = "dot";
       document.getElementById("stamp").textContent = "更新于 " + clock(Math.floor(Date.now() / 1000));
     } catch (e) {
@@ -449,6 +611,9 @@
   }
 
   document.getElementById("reload").addEventListener("click", load);
+  document.getElementById("filter").addEventListener("change", function () {
+    if (lastData) render(lastData);
+  });
   document.addEventListener("visibilitychange", function () {
     if (document.hidden) stop(); else start();
   });
