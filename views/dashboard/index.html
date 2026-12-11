@@ -93,6 +93,24 @@
   .role.vision { color: var(--accent); border-color: var(--accent); }
   .role.compress { color: var(--warn); border-color: var(--warn); }
 
+  .price {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 11px;
+    color: var(--muted);
+    white-space: nowrap;
+  }
+  .price b { color: var(--text); font-weight: 500; }
+  .src {
+    font-size: 9px;
+    border-radius: 3px;
+    padding: 0 3px;
+    margin-left: 4px;
+    border: 1px solid var(--line);
+    color: var(--muted);
+  }
+  .src.remote { color: var(--accent); border-color: var(--accent); }
+  .src.manual { color: var(--good); border-color: var(--good); }
+
   .banner {
     display: none;
     border: 1px solid var(--warn);
@@ -203,7 +221,7 @@
     <div class="card">
       <div class="k">命中率</div>
       <div class="v"><span id="m-rate">--</span><small>%</small></div>
-      <div class="n">最近一次 <span id="m-last">--</span>%</div>
+      <div class="n">最近一次 <span id="m-last">--</span></div>
     </div>
     <div class="card">
       <div class="k">请求</div>
@@ -258,6 +276,7 @@
     <span>工具列表变化 <b id="f-tool">--</b> 次</span>
     <span>工具重排 <b id="f-sort">--</b> 次</span>
     <span>统计自 <b id="f-since">--</b></span>
+    <span id="f-price">价格表 --</span>
   </footer>
 </div>
 
@@ -303,6 +322,7 @@
     var n = Number(v || 0);
     if (n >= 100) return "¥" + n.toFixed(1);
     if (n >= 1) return "¥" + n.toFixed(2);
+    if (n >= 0.01) return "¥" + n.toFixed(3);
     return "¥" + n.toFixed(4);
   }
 
@@ -449,6 +469,27 @@
     box.innerHTML = html + '</tbody></table>';
   }
 
+  function srcTag(source) {
+    if (source === "openrouter") return '<span class="src remote">远端</span>';
+    if (source === "manual") return '<span class="src manual">手动</span>';
+    if (source === "builtin") return '<span class="src">官方</span>';
+    return "";
+  }
+
+  function priceNum(v) {
+    if (v >= 0.1) return v.toFixed(2);
+    return v.toFixed(3).replace(/0+$/, "").replace(/\.$/, "");
+  }
+
+  function priceCell(m) {
+    if (!m.priced) return '<td class="num price">--</td>';
+    var miss = m.miss_price;
+    var hit = m.hit_price;
+    if (miss === undefined || hit === undefined) return '<td class="num price">--</td>';
+    return '<td class="num price"><b>' + miss.toFixed(2) + '</b> → ' +
+      priceNum(hit) + srcTag(m.price_source) + '</td>';
+  }
+
   function drawModels(list, mainModel) {
     var box = document.getElementById("models");
     if (!list || !list.length) {
@@ -457,7 +498,8 @@
     }
     var html = '<table><thead><tr>' +
       '<th>模型</th><th class="num">请求</th><th class="num">命中 token</th>' +
-      '<th class="num">输入 token</th><th class="num">命中率</th><th class="num">节约</th>' +
+      '<th class="num">输入 token</th><th class="num">命中率</th>' +
+      '<th class="num">价格 元/M</th><th class="num">节约</th>' +
       '</tr></thead><tbody>';
     list.forEach(function (m) {
       var cls = m.rate >= 70 ? "hi" : (m.rate < 5 ? "lo" : "mid");
@@ -469,6 +511,7 @@
         '<td class="num">' + fmt(m.cached) + '</td>' +
         '<td class="num">' + fmt((m.cached || 0) + (m.other || 0)) + '</td>' +
         '<td class="num ' + cls + '">' + pct(m.rate) + '%</td>' +
+        priceCell(m) +
         '<td class="num">' + money(m.saved) + '</td>' +
         '</tr>';
     });
@@ -480,14 +523,20 @@
     var c = data.config || {};
 
     document.getElementById("m-rate").textContent = pct(s.rate);
-    document.getElementById("m-last").textContent = pct(s.last_rate);
+    document.getElementById("m-last").textContent = pct(s.last_rate) + "% · 首条请求 " +
+      pct(s.cold_share) + "%";
     document.getElementById("m-req").textContent = fmt(s.req);
     document.getElementById("m-avg").textContent = s.avg_rounds === undefined ? "--" : s.avg_rounds;
     document.getElementById("m-cached").textContent = fmt(s.cached);
     document.getElementById("m-in").textContent = fmt((s.cached || 0) + (s.other || 0));
     document.getElementById("m-money").textContent = money(s.saved_money);
+    var srcName = {
+      builtin: "官方价",
+      openrouter: "远端价",
+      manual: "手动价"
+    }[s.price_source] || "无价格";
     document.getElementById("m-money-note").textContent = s.main_model
-      ? "主 " + shortModel(s.main_model) + " 命中 " + pct(s.main_rate) + "%"
+      ? "主 " + shortModel(s.main_model) + " " + pct(s.main_rate) + "% · " + srcName
       : "按各模型输入价估算";
     document.getElementById("m-keep").textContent = fmt(c.keep_turns);
     document.getElementById("m-trigger").textContent = fmt(c.trigger_turns);
@@ -498,6 +547,24 @@
     document.getElementById("f-sort").textContent = fmt(s.sorted);
     document.getElementById("f-since").textContent = clock(s.since);
 
+    var p = data.pricing || {};
+    var priceBox = document.getElementById("f-price");
+    if (p.count) {
+      var srcLabel = {
+        openrouter: "OpenRouter",
+        builtin: "内置表",
+        cache: "本地缓存"
+      }[p.source] || p.source;
+      var ageTxt = "刚刚";
+      if (p.age >= 86400) ageTxt = Math.round(p.age / 86400) + " 天前";
+      else if (p.age >= 3600) ageTxt = Math.round(p.age / 3600) + " 小时前";
+      else if (p.age >= 60) ageTxt = Math.round(p.age / 60) + " 分钟前";
+      priceBox.textContent = "价格表 " + srcLabel + " " + p.count + " 个 · 汇率 " +
+        (p.fx ? p.fx.toFixed(2) : "--") + " · " + ageTxt;
+    } else {
+      priceBox.textContent = "价格表 未拉取，用内置价";
+    }
+
     var diag = data.diagnostic || {};
     var banner = document.getElementById("banner");
     var notes = [];
@@ -506,8 +573,14 @@
         "，小于触发轮数 " + (c.trigger_turns || "") + "。改成 -1 后阶梯窗口才生效。");
     }
     if (diag.dead_models && diag.dead_models.length) {
-      notes.push(diag.dead_models.join("、") +
-        " 请求量够了但缓存命中为 0，这条链路没有返回缓存。");
+      var line = diag.dead_models.join("、") +
+        " 请求量够了但缓存命中接近 0，这条链路没有返回缓存。";
+      var sw = diag.switch;
+      if (sw && sw.gain > 0) {
+        line += "按 " + shortModel(sw.to) + " 的 " + pct(sw.rate) +
+          "% 命中率估算，这些流量挪过去每天能省 ¥" + Number(sw.gain).toFixed(2) + "。";
+      }
+      notes.push(line);
     }
     if (notes.length) {
       banner.style.display = "block";
@@ -531,6 +604,27 @@
     var active = sel.value;
 
     drawConfs(byConf, active);
+
+    // 选了某个配置，上面卡片跟着换
+    var focus = null;
+    if (active) {
+      for (var j = 0; j < byConf.length; j++) {
+        if (byConf[j].id === active) { focus = byConf[j]; break; }
+      }
+    }
+    if (focus) {
+      document.getElementById("m-rate").textContent = pct(focus.rate);
+      document.getElementById("m-req").textContent = fmt(focus.req);
+      document.getElementById("m-cached").textContent = fmt(focus.cached);
+      document.getElementById("m-in").textContent =
+        fmt((focus.cached || 0) + (focus.other || 0));
+      document.getElementById("m-money").textContent = money(focus.saved);
+      document.getElementById("m-last").textContent = "--";
+      var fm = focus.main_model ? shortModel(focus.main_model) : "";
+      document.getElementById("m-money-note").textContent = fm
+        ? "主 " + fm
+        : "该配置没有主模型";
+    }
 
     var shown = data.models || [];
     var title = "模型命中 · 近 24 小时";

@@ -6,59 +6,43 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import os
 import sqlite3
 import time
+from collections import Counter
 from datetime import datetime, timezone
 
 from astrbot.api import AstrBotConfig, logger
 from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.star import Context, Star
 
+try:
+    from .pricing import PriceBook
+except ImportError:
+    import importlib.util
+
+    _spec = importlib.util.spec_from_file_location(
+        "astrbot_plugin_cache_hit_boost_pricing",
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "pricing.py"),
+    )
+    _pricing_mod = importlib.util.module_from_spec(_spec)
+    _spec.loader.exec_module(_pricing_mod)
+    PriceBook = _pricing_mod.PriceBook
+
 PLUGIN_NAME = "astrbot_plugin_cache_hit_boost"
 DATA_DIR = os.path.join("data", "plugin_data", PLUGIN_NAME)
 STATS_FILE = os.path.join(DATA_DIR, "stats.json")
+PRICE_FILE = os.path.join(DATA_DIR, "prices.json")
 
 SERIES_MAX = 240
 TRIMS_MAX = 60
 SESSIONS_MAX = 300
 FLUSH_INTERVAL = 10.0
-
-# 元 / 百万 token，(未命中输入价, 命中输入价)。键按子串匹配，长的写前面。
-# 走中转时实际价格以中转为准，这里只是官方参考价，可在插件配置里覆盖。
-PRICE_TABLE = (
-    ("deepseek-v4-pro", 3.0, 0.025),
-    ("deepseek-v4-flash", 1.0, 0.02),
-    ("deepseek-v3", 2.0, 0.5),
-    ("minimax-m3.1-flash", 1.0, 0.2),
-    ("minimax-m3", 2.1, 0.42),
-    ("ernie-5.5-flash", 2.0, 0.1),
-    ("sensenova-6.8-flash", 3.0, 0.6),
-    ("glm-5.3", 1.0, 0.2),
-    ("kimi-k3", 1.0, 0.2),
-    ("gpt-oss-120b", 0.6, 0.06),
-)
-DEFAULT_PRICE = (0.0, 0.0)
-
-
-def _price(model: str, overrides=None):
-    """返回 (未命中价, 命中价, 命中依据)。"""
-    name = (model or "").lower()
-    if isinstance(overrides, dict):
-        for key, val in overrides.items():
-            if not key or key.lower() not in name:
-                continue
-            try:
-                pair = str(val).replace("，", ",").split(",")
-                return float(pair[0]), float(pair[1]), key
-            except (IndexError, TypeError, ValueError):
-                continue
-    for key, miss, hit in PRICE_TABLE:
-        if key in name:
-            return miss, hit, key
-    return DEFAULT_PRICE[0], DEFAULT_PRICE[1], ""
+PRICE_REFRESH = 21600.0
+PAYLOAD_TTL = 8.0
 
 
 def _digest(value) -> str:
@@ -162,6 +146,9 @@ class PrefixGuard(Star):
         self._dirty = False
         self._umo_cache = {}
         self._stats = self._load_stats()
+        self._prices = PriceBook(PRICE_FILE)
+        self._price_task = None
+        self._payload_cache = (0.0, None)
 
     # ---------------------------------------------------------------- 配置
 
@@ -420,11 +407,33 @@ class PrefixGuard(Star):
                 ok += 1
             except Exception as exc:
                 logger.warning(f"[cache_hit_boost] 注册接口失败: {exc}")
+
+        try:
+            await asyncio.to_thread(self._prices.refresh)
+        except Exception as exc:
+            logger.warning(f"[cache_hit_boost] 价格表拉取失败: {exc}")
+        self._price_task = asyncio.create_task(self._price_loop())
+
+        status = self._prices.status()
         logger.info(
-            f"[cache_hit_boost] 看板接口 {ok} 条已注册，保留 {self.keep_turns} 轮 / 触发 {self.trigger_turns} 轮"
+            f"[cache_hit_boost] 看板接口 {ok} 条已注册，保留 {self.keep_turns} 轮 / 触发 {self.trigger_turns} 轮；"
+            f"价格来源 {status['source']}，{status['count']} 个模型"
         )
 
+    async def _price_loop(self) -> None:
+        while True:
+            try:
+                await asyncio.sleep(PRICE_REFRESH)
+                await asyncio.to_thread(self._prices.refresh)
+            except asyncio.CancelledError:
+                return
+            except Exception as exc:
+                logger.warning(f"[cache_hit_boost] 价格表刷新失败: {exc}")
+
     async def terminate(self) -> None:
+        if self._price_task is not None:
+            self._price_task.cancel()
+            self._price_task = None
         self._flush(force=True)
 
     def _diagnose(self, models=None) -> dict:
@@ -442,16 +451,41 @@ class PrefixGuard(Star):
 
         # 请求量够多却几乎不命中的模型，前缀再稳也拿不到缓存
         dead = [
-            row["model"]
-            for row in (models or [])
-            if row["req"] >= 5 and row["rate"] <= 1.0
+            row for row in (models or []) if row["req"] >= 5 and row["rate"] <= 3.0
         ]
+        # 实测能命中的模型，拿来当参照
+        good = [
+            row for row in (models or []) if row["req"] >= 5 and row["rate"] >= 20.0
+        ]
+
+        switch = None
+        if dead and good:
+            best = max(good, key=lambda r: r["rate"])
+            best_miss, best_hit, best_key, _ = self._prices.lookup(
+                best["model"], self._price_overrides()
+            )
+            if best_key and best_miss > best_hit:
+                rate = best["rate"] / 100.0
+                gain = 0.0
+                tokens = 0
+                for row in dead:
+                    total_in = row["cached"] + row["other"]
+                    tokens += total_in
+                    gain += total_in * rate * (best_miss - best_hit) / 1_000_000
+                if gain > 0:
+                    switch = {
+                        "to": best["model"],
+                        "rate": best["rate"],
+                        "tokens": tokens,
+                        "gain": round(gain, 2),
+                    }
 
         return {
             "max_turns": max_turns,
             "limited": limited,
             "suggest": self.trigger_turns + 1,
-            "dead_models": dead,
+            "dead_models": [row["model"] for row in dead],
+            "switch": switch,
         }
 
     def _db_path(self):
@@ -525,7 +559,7 @@ class PrefixGuard(Star):
         out = []
         for model, count, cached, other in rows:
             total = (cached or 0) + (other or 0)
-            miss, hit, key = _price(model, self._price_overrides())
+            miss, hit, key, source = self._prices.lookup(model, self._price_overrides())
             out.append(
                 {
                     "model": model,
@@ -535,9 +569,40 @@ class PrefixGuard(Star):
                     "rate": round((cached or 0) / total * 100, 1) if total else 0.0,
                     "saved": round((cached or 0) * (miss - hit) / 1_000_000, 4),
                     "priced": bool(key),
+                    "price_source": source,
+                    "miss_price": round(miss, 4),
+                    "hit_price": round(hit, 4),
                 }
             )
         return out
+
+    def _db_recent_model(self, umo: str = "", limit: int = 30) -> str:
+        """最近若干条请求里出现最多的模型，反映当前在用的那个。"""
+        path = self._db_path()
+        if not path:
+            return ""
+        sql = (
+            "SELECT provider_model FROM chat_request_stats "
+            "WHERE provider_model IS NOT NULL AND provider_model != ''"
+        )
+        params = []
+        if umo:
+            sql += " AND umo = ?"
+            params.append(umo)
+        sql += " ORDER BY created_at DESC LIMIT ?"
+        params.append(int(limit))
+        try:
+            conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=3)
+        except Exception:
+            return ""
+        try:
+            rows = conn.cursor().execute(sql, params).fetchall()
+        except Exception:
+            return ""
+        finally:
+            conn.close()
+        counter = Counter(row[0] for row in rows)
+        return counter.most_common(1)[0][0] if counter else ""
 
     def _detect_model(self, umo: str, req=None, event=None) -> dict:
         """按请求记录判实际在用的模型，不依赖配置文件放在哪。
@@ -727,7 +792,7 @@ class PrefixGuard(Star):
                 }
                 buckets[cid] = item
 
-            miss, hit, key = _price(model, overrides)
+            miss, hit, key, source = self._prices.lookup(model, overrides)
             money = cached * (miss - hit) / 1_000_000 if key else 0.0
             item["req"] += count
             item["cached"] += cached
@@ -737,7 +802,18 @@ class PrefixGuard(Star):
             role = self._role_of(model, by_id.get(cid) or {})
             slot = item["models"].setdefault(
                 model,
-                {"model": model, "role": role, "req": 0, "cached": 0, "other": 0, "saved": 0.0},
+                {
+                    "model": model,
+                    "role": role,
+                    "req": 0,
+                    "cached": 0,
+                    "other": 0,
+                    "saved": 0.0,
+                    "priced": bool(key),
+                    "price_source": source,
+                    "miss_price": round(miss, 4),
+                    "hit_price": round(hit, 4),
+                },
             )
             slot["req"] += count
             slot["cached"] += cached
@@ -871,6 +947,11 @@ class PrefixGuard(Star):
         }
 
     def _payload(self) -> dict:
+        now = time.time()
+        cached_at, cached = self._payload_cache
+        if cached is not None and now - cached_at < PAYLOAD_TTL:
+            return cached
+
         totals = self._stats["totals"]
         snapshot = self._db_snapshot()
         models = self._db_models("", days=1)
@@ -879,8 +960,11 @@ class PrefixGuard(Star):
         session_models = self._db_models("", days=1, sessions_only=True)
         conf_model = self._config_model("")
 
-        # 主对话模型只看真实会话，插件内部调用不算
-        if session_models:
+        # 主对话模型看最近请求，配置改过之后不会被旧数据带偏
+        recent_model = self._db_recent_model("")
+        if recent_model:
+            main_model, main_source = recent_model, "actual"
+        elif session_models:
             main_model, main_source = session_models[0]["model"], "actual"
         elif models:
             main_model, main_source = models[0]["model"], "actual"
@@ -889,7 +973,7 @@ class PrefixGuard(Star):
         else:
             main_model, main_source = "", "none"
 
-        miss_price, hit_price, price_key = _price(
+        miss_price, hit_price, price_key, price_source = self._prices.lookup(
             main_model, self._price_overrides()
         )
 
@@ -973,6 +1057,7 @@ class PrefixGuard(Star):
         summary["miss_price"] = miss_price
         summary["hit_price"] = hit_price
         summary["priced"] = bool(price_key)
+        summary["price_source"] = price_source
         summary["main_model"] = main_model
         summary["model_source"] = main_source
         summary["config_model"] = conf_model
@@ -980,6 +1065,8 @@ class PrefixGuard(Star):
         summary["main_cached"] = main_cached
 
         rounds = [row["rounds"] for row in sessions if row["rounds"]]
+        cold = len(sessions)
+        total_req = summary["req"] or 0
         summary.update(
             {
                 "trim_events": totals["trim_events"],
@@ -989,10 +1076,13 @@ class PrefixGuard(Star):
                 "tool_changed": totals.get("tool_changed", 0),
                 "avg_rounds": round(sum(rounds) / len(rounds), 1) if rounds else 0,
                 "since": int(self._stats.get("since", 0)),
+                # 每个会话的第一条请求没有前缀可复用，天生不可能命中
+                "cold_req": cold,
+                "cold_share": round(cold / total_req * 100, 1) if total_req else 0.0,
             }
         )
 
-        return {
+        result = {
             "summary": summary,
             "series": series,
             "sessions": sessions[:50],
@@ -1005,8 +1095,11 @@ class PrefixGuard(Star):
                 "keep_turns": self.keep_turns,
                 "trigger_turns": self.trigger_turns,
             },
+            "pricing": self._prices.status(),
             "diagnostic": self._diagnose(models),
         }
+        self._payload_cache = (now, result)
+        return result
 
     async def _api_stats(self):
         return self._payload()

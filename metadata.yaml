@@ -7,9 +7,10 @@ desc: >-
   工具列表按名字排序下发，消掉注册顺序抖动。
   每轮比对 system_prompt 和工具列表的指纹，命中量从 AstrBot 的请求统计表汇总。
   看板按配置文件拆开统计，能按配置筛选，并列出主对话、视觉、压缩三个模型各自的调用量。
-  缓存命中的 token 按模型输入价折算成金额，价格可在插件配置里覆盖。
+  缓存命中的 token 按模型输入价折算成金额，价格优先用内置官方价，没有的从 OpenRouter 拉取。
+  请求量够多却不命中缓存的链路，看板会提示换模型每天能省多少。
 help: 管理员发送 /prefix 查看统计，/prefix reset 清空裁剪记录。看板在插件页。
-version: 1.0.3
+version: 1.0.4
 author: Elauk
 repo: https://github.com/hckerelauk-git/astrbot_plugin_cache_hit_boost
 astrbot_version: ">=4.17.0"
