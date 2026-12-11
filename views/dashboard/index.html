@@ -221,7 +221,7 @@
     <div class="card">
       <div class="k">命中率</div>
       <div class="v"><span id="m-rate">--</span><small>%</small></div>
-      <div class="n">最近一次 <span id="m-last">--</span></div>
+      <div class="n"><span id="m-last">--</span></div>
     </div>
     <div class="card">
       <div class="k">请求</div>
@@ -276,6 +276,7 @@
     <span>工具列表变化 <b id="f-tool">--</b> 次</span>
     <span>工具重排 <b id="f-sort">--</b> 次</span>
     <span>统计自 <b id="f-since">--</b></span>
+    <span id="f-cold">首条请求 --</span>
     <span id="f-price">价格表 --</span>
   </footer>
 </div>
@@ -445,7 +446,7 @@
       return;
     }
     var html = '<table><thead><tr>' +
-      '<th>配置</th><th class="num">请求</th>' +
+      '<th>配置</th><th class="num">会话</th><th class="num">请求</th>' +
       '<th class="num">命中率</th><th class="num">节约</th>' +
       '</tr></thead><tbody>';
     list.forEach(function (c) {
@@ -457,10 +458,14 @@
       roles += roleChip("", "主", r.main);
       roles += roleChip("vision", "视觉", r.vision);
       roles += roleChip("compress", "压缩", r.compress);
+      var sess = c.plugin_only
+        ? '<span class="src">无会话</span>'
+        : fmt(c.sessions);
       html += '<tr' + style + '>' +
         '<td><b>' + esc(c.name) + '</b><br>' +
         '<span class="role">' + esc(String(c.id).slice(0, 14)) + '</span>' +
         (roles ? '<br>' + roles : '') + '</td>' +
+        '<td class="num">' + sess + '</td>' +
         '<td class="num">' + fmt(c.req) + '</td>' +
         '<td class="num ' + cls + '">' + pct(c.rate) + '%</td>' +
         '<td class="num">' + money(c.saved) + '</td>' +
@@ -523,8 +528,8 @@
     var c = data.config || {};
 
     document.getElementById("m-rate").textContent = pct(s.rate);
-    document.getElementById("m-last").textContent = pct(s.last_rate) + "% · 首条请求 " +
-      pct(s.cold_share) + "%";
+    document.getElementById("m-last").textContent =
+      "对话 " + pct(s.dlg_rate) + "% · 插件 " + pct(s.plug_rate) + "%";
     document.getElementById("m-req").textContent = fmt(s.req);
     document.getElementById("m-avg").textContent = s.avg_rounds === undefined ? "--" : s.avg_rounds;
     document.getElementById("m-cached").textContent = fmt(s.cached);
@@ -546,6 +551,8 @@
     document.getElementById("f-tool").textContent = fmt(s.tool_changed);
     document.getElementById("f-sort").textContent = fmt(s.sorted);
     document.getElementById("f-since").textContent = clock(s.since);
+    document.getElementById("f-cold").textContent =
+      "首条请求 " + pct(s.cold_share) + "%（" + fmt(s.cold_req) + " / " + fmt(s.req) + "）";
 
     var p = data.pricing || {};
     var priceBox = document.getElementById("f-price");
@@ -571,6 +578,13 @@
     if (diag.limited) {
       notes.push("核心按轮裁剪 max_turns = " + diag.max_turns +
         "，小于触发轮数 " + (c.trigger_turns || "") + "。改成 -1 后阶梯窗口才生效。");
+    }
+    // 插件内部调用没有会话上下文，混进来会把命中率拉得很低
+    var plugShare = s.req ? (s.plug_req || 0) / s.req * 100 : 0;
+    if (plugShare >= 40) {
+      notes.push("本次统计里 " + pct(plugShare) + "% 的请求（" + fmt(s.plug_req) +
+        " 次）来自插件内部调用，它们没有会话历史，命中率只有 " + pct(s.plug_rate) +
+        "%。真实对话的命中率是 " + pct(s.dlg_rate) + "%。");
     }
     if (diag.dead_models && diag.dead_models.length) {
       var line = diag.dead_models.join("、") +

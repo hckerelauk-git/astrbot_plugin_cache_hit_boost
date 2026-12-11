@@ -705,7 +705,10 @@ class PrefixGuard(Star):
             out.append(
                 {
                     "id": cid,
-                    "name": str(info.get("name") or cid[:8]),
+                    # default 是没有会话归属时用的那份，实际服务的是插件内部调用
+                    "name": "插件调用 · 默认配置"
+                    if cid == "default"
+                    else str(info.get("name") or cid[:8]),
                     "path": str(info.get("path") or ""),
                     "main_model": self._role_model(conf, "main"),
                     "vision_model": self._role_model(conf, "vision"),
@@ -789,6 +792,7 @@ class PrefixGuard(Star):
                     "other": 0,
                     "saved": 0.0,
                     "models": {},
+                    "umos": set(),
                 }
                 buckets[cid] = item
 
@@ -815,6 +819,7 @@ class PrefixGuard(Star):
                     "hit_price": round(hit, 4),
                 },
             )
+            item["umos"].add(umo or "")
             slot["req"] += count
             slot["cached"] += cached
             slot["other"] += other
@@ -825,6 +830,9 @@ class PrefixGuard(Star):
             total = item["cached"] + item["other"]
             item["rate"] = round(item["cached"] / total * 100, 1) if total else 0.0
             item["saved"] = round(item["saved"], 4)
+            umos = item.pop("umos", set())
+            item["sessions"] = len([u for u in umos if u])
+            item["plugin_only"] = not any(umos)
             models = sorted(item["models"].values(), key=lambda r: r["req"], reverse=True)
             for row in models:
                 row_total = row["cached"] + row["other"]
@@ -881,6 +889,22 @@ class PrefixGuard(Star):
             )
             req, cached, other, output = cur.fetchone()
 
+            # 真实对话和插件内部调用分开算，混在一起看不出问题
+            cur.execute(
+                "SELECT "
+                "COALESCE(SUM(CASE WHEN umo IS NULL OR umo = '' THEN 1 ELSE 0 END),0), "
+                "COALESCE(SUM(CASE WHEN umo IS NULL OR umo = '' THEN token_input_cached ELSE 0 END),0), "
+                "COALESCE(SUM(CASE WHEN umo IS NULL OR umo = '' THEN token_input_other ELSE 0 END),0), "
+                "COALESCE(SUM(CASE WHEN umo IS NOT NULL AND umo != '' THEN 1 ELSE 0 END),0), "
+                "COALESCE(SUM(CASE WHEN umo IS NOT NULL AND umo != '' THEN token_input_cached ELSE 0 END),0), "
+                "COALESCE(SUM(CASE WHEN umo IS NOT NULL AND umo != '' THEN token_input_other ELSE 0 END),0) "
+                "FROM chat_request_stats WHERE created_at >= datetime('now', ?)",
+                (cutoff,),
+            )
+            plug_req, plug_cached, plug_other, dlg_req, dlg_cached, dlg_other = (
+                cur.fetchone()
+            )
+
             cur.execute(
                 "SELECT umo, COUNT(*), COALESCE(SUM(token_input_cached),0), "
                 "COALESCE(SUM(token_input_other),0), COALESCE(SUM(token_output),0), "
@@ -935,6 +959,9 @@ class PrefixGuard(Star):
             if tail_cached + tail_other:
                 last_rate = round(tail_cached / (tail_cached + tail_other) * 100, 1)
 
+        plug_total = (plug_cached or 0) + (plug_other or 0)
+        dlg_total = (dlg_cached or 0) + (dlg_other or 0)
+
         return {
             "hours": hours,
             "req": req,
@@ -944,6 +971,10 @@ class PrefixGuard(Star):
             "last_rate": last_rate,
             "sessions": sessions,
             "series": series,
+            "plug_req": plug_req or 0,
+            "plug_rate": round((plug_cached or 0) / plug_total * 100, 1) if plug_total else 0.0,
+            "dlg_req": dlg_req or 0,
+            "dlg_rate": round((dlg_cached or 0) / dlg_total * 100, 1) if dlg_total else 0.0,
         }
 
     def _payload(self) -> dict:
@@ -988,6 +1019,10 @@ class PrefixGuard(Star):
                 "last_rate": snapshot["last_rate"],
                 "saved": int(snapshot["cached"] * 0.9),
                 "hours": snapshot["hours"],
+                "plug_req": snapshot.get("plug_req", 0),
+                "plug_rate": snapshot.get("plug_rate", 0.0),
+                "dlg_req": snapshot.get("dlg_req", 0),
+                "dlg_rate": snapshot.get("dlg_rate", 0.0),
             }
             sessions = snapshot["sessions"]
             series = snapshot["series"]
