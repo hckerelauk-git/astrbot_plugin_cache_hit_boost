@@ -246,7 +246,7 @@
   </div>
 
   <div class="panel">
-    <h2>命中率走势</h2>
+    <h2 id="chart-title">命中率走势</h2>
     <div id="chart"></div>
   </div>
 
@@ -276,6 +276,7 @@
     <span>工具列表变化 <b id="f-tool">--</b> 次</span>
     <span>工具重排 <b id="f-sort">--</b> 次</span>
     <span>统计自 <b id="f-since">--</b></span>
+    <span id="f-split">对话 -- · 插件 --</span>
     <span id="f-cold">首条请求 --</span>
     <span id="f-price">价格表 --</span>
   </footer>
@@ -378,8 +379,9 @@
           '" r="3.5" fill="var(--accent)"/>' +
         '<line class="axis-line" x1="' + PL + '" y1="' + (PT + ih) +
           '" x2="' + (W - PR) + '" y2="' + (PT + ih) + '"/>' +
-        '<text class="tick" x="' + PL + '" y="' + (H - 7) + '">' + rows.length + ' 次请求前</text>' +
-        '<text class="tick" x="' + (W - PR) + '" y="' + (H - 7) + '" text-anchor="end">最新</text>' +
+        '<text class="tick" x="' + PL + '" y="' + (H - 7) + '">' + clock(rows[0][0]) + '</text>' +
+        '<text class="tick" x="' + (W - PR) + '" y="' + (H - 7) + '" text-anchor="end">' +
+          clock(rows[rows.length - 1][0]) + '</text>' +
       '</svg>';
   }
 
@@ -529,7 +531,7 @@
 
     document.getElementById("m-rate").textContent = pct(s.rate);
     document.getElementById("m-last").textContent =
-      "对话 " + pct(s.dlg_rate) + "% · 插件 " + pct(s.plug_rate) + "%";
+      "多轮 " + pct(s.multi_rate) + "% · 单条 " + pct(s.solo_rate) + "%";
     document.getElementById("m-req").textContent = fmt(s.req);
     document.getElementById("m-avg").textContent = s.avg_rounds === undefined ? "--" : s.avg_rounds;
     document.getElementById("m-cached").textContent = fmt(s.cached);
@@ -551,6 +553,9 @@
     document.getElementById("f-tool").textContent = fmt(s.tool_changed);
     document.getElementById("f-sort").textContent = fmt(s.sorted);
     document.getElementById("f-since").textContent = clock(s.since);
+    document.getElementById("f-split").textContent =
+      "对话 " + pct(s.dlg_rate) + "%（" + fmt(s.dlg_req) + " 次）· 插件 " +
+      pct(s.plug_rate) + "%（" + fmt(s.plug_req) + " 次）";
     document.getElementById("f-cold").textContent =
       "首条请求 " + pct(s.cold_share) + "%（" + fmt(s.cold_req) + " / " + fmt(s.req) + "）";
 
@@ -575,18 +580,41 @@
     var diag = data.diagnostic || {};
     var banner = document.getElementById("banner");
     var notes = [];
+
+    var byConf = data.by_conf || [];
+    var sel = document.getElementById("filter");
+    var want = [""].concat(byConf.map(function (c) { return c.id; }));
+    var now = Array.prototype.map.call(sel.options, function (o) { return o.value; });
+    if (want.join("|") !== now.join("|")) {
+      var keep = sel.value;
+      sel.innerHTML = '<option value="">全部配置</option>' +
+        byConf.map(function (c) {
+          return '<option value="' + esc(c.id) + '">' + esc(c.name) + '</option>';
+        }).join("");
+      if (want.indexOf(keep) >= 0) sel.value = keep;
+    }
+    var active = sel.value;
+    var focus = null;
+    if (active) {
+      for (var j = 0; j < byConf.length; j++) {
+        if (byConf[j].id === active) { focus = byConf[j]; break; }
+      }
+    }
+
     if (diag.limited) {
       notes.push("核心按轮裁剪 max_turns = " + diag.max_turns +
         "，小于触发轮数 " + (c.trigger_turns || "") + "。改成 -1 后阶梯窗口才生效。");
     }
     // 插件内部调用没有会话上下文，混进来会把命中率拉得很低
     var plugShare = s.req ? (s.plug_req || 0) / s.req * 100 : 0;
-    if (plugShare >= 40) {
+    if (focus && focus.plugin_only) {
+      notes.push(focus.name + " 下面全是插件内部调用，没有会话历史，命中率天然偏低。");
+    } else if (!focus && plugShare >= 40) {
       notes.push("本次统计里 " + pct(plugShare) + "% 的请求（" + fmt(s.plug_req) +
         " 次）来自插件内部调用，它们没有会话历史，命中率只有 " + pct(s.plug_rate) +
         "%。真实对话的命中率是 " + pct(s.dlg_rate) + "%。");
     }
-    if (diag.dead_models && diag.dead_models.length) {
+    if (!focus && diag.dead_models && diag.dead_models.length) {
       var line = diag.dead_models.join("、") +
         " 请求量够了但缓存命中接近 0，这条链路没有返回缓存。";
       var sw = diag.switch;
@@ -603,29 +631,8 @@
       banner.style.display = "none";
     }
 
-    var byConf = data.by_conf || [];
-    var sel = document.getElementById("filter");
-    var want = [""].concat(byConf.map(function (c) { return c.id; }));
-    var now = Array.prototype.map.call(sel.options, function (o) { return o.value; });
-    if (want.join("|") !== now.join("|")) {
-      var keep = sel.value;
-      sel.innerHTML = '<option value="">全部配置</option>' +
-        byConf.map(function (c) {
-          return '<option value="' + esc(c.id) + '">' + esc(c.name) + '</option>';
-        }).join("");
-      if (want.indexOf(keep) >= 0) sel.value = keep;
-    }
-    var active = sel.value;
-
     drawConfs(byConf, active);
 
-    // 选了某个配置，上面卡片跟着换
-    var focus = null;
-    if (active) {
-      for (var j = 0; j < byConf.length; j++) {
-        if (byConf[j].id === active) { focus = byConf[j]; break; }
-      }
-    }
     if (focus) {
       document.getElementById("m-rate").textContent = pct(focus.rate);
       document.getElementById("m-req").textContent = fmt(focus.req);
@@ -633,7 +640,9 @@
       document.getElementById("m-in").textContent =
         fmt((focus.cached || 0) + (focus.other || 0));
       document.getElementById("m-money").textContent = money(focus.saved);
-      document.getElementById("m-last").textContent = "--";
+      document.getElementById("m-last").textContent = focus.plugin_only
+        ? "无会话调用"
+        : fmt(focus.sessions) + " 个会话";
       var fm = focus.main_model ? shortModel(focus.main_model) : "";
       document.getElementById("m-money-note").textContent = fm
         ? "主 " + fm
@@ -642,19 +651,25 @@
 
     var shown = data.models || [];
     var title = "模型命中 · 近 24 小时";
+    var series = data.series;
+    var chartTitle = "命中率走势";
     if (active) {
       for (var i = 0; i < byConf.length; i++) {
         if (byConf[i].id === active) {
           shown = byConf[i].models;
           title = "模型命中 · " + byConf[i].name;
+          chartTitle = "命中率走势 · " + byConf[i].name;
           break;
         }
       }
+      var byConfSeries = data.series_by_conf || {};
+      series = byConfSeries[active] || [];
     }
     document.getElementById("models-title").textContent = title;
+    document.getElementById("chart-title").textContent = chartTitle;
     drawModels(shown, s.main_model);
 
-    drawChart(data.series);
+    drawChart(series);
     drawSessions(data.sessions);
     drawTrims(data.trims);
   }

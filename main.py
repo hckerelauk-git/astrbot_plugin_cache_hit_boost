@@ -702,13 +702,13 @@ class PrefixGuard(Star):
                 conf = None
             if conf is None:
                 continue
+            raw_name = str(info.get("name") or "").strip()
+            if not raw_name or raw_name == cid:
+                raw_name = "默认配置" if cid == "default" else cid[:8]
             out.append(
                 {
                     "id": cid,
-                    # default 是没有会话归属时用的那份，实际服务的是插件内部调用
-                    "name": "插件调用 · 默认配置"
-                    if cid == "default"
-                    else str(info.get("name") or cid[:8]),
+                    "name": raw_name,
                     "path": str(info.get("path") or ""),
                     "main_model": self._role_model(conf, "main"),
                     "vision_model": self._role_model(conf, "vision"),
@@ -869,6 +869,44 @@ class PrefixGuard(Star):
         out.sort(key=lambda r: r["req"], reverse=True)
         return out
 
+    def _db_series_by_conf(self, hours: int = 24):
+        """每个配置各自的命中走势，按小时聚合。"""
+        path = self._db_path()
+        if not path:
+            return {}
+        try:
+            conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=3)
+        except Exception:
+            return {}
+        try:
+            rows = conn.cursor().execute(
+                "SELECT umo, created_at, COALESCE(token_input_cached,0), "
+                "COALESCE(token_input_other,0) FROM chat_request_stats "
+                "WHERE created_at >= datetime('now', ?) "
+                "AND COALESCE(token_input_cached,0) + COALESCE(token_input_other,0) > 0",
+                (f"-{int(hours)} hours",),
+            ).fetchall()
+        except Exception:
+            return {}
+        finally:
+            conn.close()
+
+        buckets = {}
+        for umo, created_at, cached, other in rows:
+            cid = self._conf_id_for(umo or "")
+            hour = str(created_at)[:13]
+            slot = buckets.setdefault(cid, {}).setdefault(hour, [0, 0])
+            slot[0] += cached
+            slot[1] += other
+
+        out = {}
+        for cid, hour_map in buckets.items():
+            out[cid] = [
+                [self._to_ts(f"{hour}:00:00"), val[0], val[1]]
+                for hour, val in sorted(hour_map.items())
+            ]
+        return out
+
     def _db_snapshot(self, hours: int = 24):
         """读 AstrBot 自己的请求统计表。"""
         path = self._db_path()
@@ -905,6 +943,22 @@ class PrefixGuard(Star):
                 cur.fetchone()
             )
 
+            # 单条会话只有系统提示词能命中，和多轮会话差很远
+            cur.execute(
+                "SELECT "
+                "COALESCE(SUM(CASE WHEN n = 1 THEN c ELSE 0 END),0), "
+                "COALESCE(SUM(CASE WHEN n = 1 THEN o ELSE 0 END),0), "
+                "COALESCE(SUM(CASE WHEN n >= 2 THEN c ELSE 0 END),0), "
+                "COALESCE(SUM(CASE WHEN n >= 2 THEN o ELSE 0 END),0) "
+                "FROM (SELECT umo, COUNT(*) AS n, "
+                "COALESCE(SUM(token_input_cached),0) AS c, "
+                "COALESCE(SUM(token_input_other),0) AS o "
+                "FROM chat_request_stats WHERE created_at >= datetime('now', ?) "
+                "AND umo IS NOT NULL AND umo != '' GROUP BY umo)",
+                (cutoff,),
+            )
+            solo_c, solo_o, multi_c, multi_o = cur.fetchone()
+
             cur.execute(
                 "SELECT umo, COUNT(*), COALESCE(SUM(token_input_cached),0), "
                 "COALESCE(SUM(token_input_other),0), COALESCE(SUM(token_output),0), "
@@ -917,14 +971,14 @@ class PrefixGuard(Star):
             session_rows = cur.fetchall()
 
             cur.execute(
-                "SELECT created_at, COALESCE(token_input_cached,0), "
-                "COALESCE(token_input_other,0) "
+                "SELECT strftime('%Y-%m-%d %H:00:00', created_at) AS h, "
+                "COALESCE(SUM(token_input_cached),0), "
+                "COALESCE(SUM(token_input_other),0) "
                 "FROM chat_request_stats WHERE created_at >= datetime('now', ?) "
-                "AND COALESCE(token_input_cached,0) + COALESCE(token_input_other,0) > 0 "
-                "ORDER BY created_at DESC LIMIT ?",
-                (cutoff, SERIES_MAX),
+                "GROUP BY h ORDER BY h",
+                (cutoff,),
             )
-            series_rows = cur.fetchall()[::-1]
+            series_rows = cur.fetchall()
         except Exception:
             return None
         finally:
@@ -961,6 +1015,8 @@ class PrefixGuard(Star):
 
         plug_total = (plug_cached or 0) + (plug_other or 0)
         dlg_total = (dlg_cached or 0) + (dlg_other or 0)
+        solo_total = (solo_c or 0) + (solo_o or 0)
+        multi_total = (multi_c or 0) + (multi_o or 0)
 
         return {
             "hours": hours,
@@ -975,6 +1031,10 @@ class PrefixGuard(Star):
             "plug_rate": round((plug_cached or 0) / plug_total * 100, 1) if plug_total else 0.0,
             "dlg_req": dlg_req or 0,
             "dlg_rate": round((dlg_cached or 0) / dlg_total * 100, 1) if dlg_total else 0.0,
+            "solo_rate": round((solo_c or 0) / solo_total * 100, 1) if solo_total else 0.0,
+            "solo_tokens": solo_total,
+            "multi_rate": round((multi_c or 0) / multi_total * 100, 1) if multi_total else 0.0,
+            "multi_tokens": multi_total,
         }
 
     def _payload(self) -> dict:
@@ -1023,6 +1083,10 @@ class PrefixGuard(Star):
                 "plug_rate": snapshot.get("plug_rate", 0.0),
                 "dlg_req": snapshot.get("dlg_req", 0),
                 "dlg_rate": snapshot.get("dlg_rate", 0.0),
+                "solo_rate": snapshot.get("solo_rate", 0.0),
+                "solo_tokens": snapshot.get("solo_tokens", 0),
+                "multi_rate": snapshot.get("multi_rate", 0.0),
+                "multi_tokens": snapshot.get("multi_tokens", 0),
             }
             sessions = snapshot["sessions"]
             series = snapshot["series"]
@@ -1120,6 +1184,7 @@ class PrefixGuard(Star):
         result = {
             "summary": summary,
             "series": series,
+            "series_by_conf": self._db_series_by_conf(24),
             "sessions": sessions[:50],
             "models": models,
             "profiles": profiles,
